@@ -14,6 +14,9 @@ tags = ["library"]
 side = "server"
 platform = "win-x64"
 
+[variants."".deps]
+"@library" = "*"
+
 [[variants."".assets]]
 type = "zip"
 urls = ["https://{{id}}/releases/download/v{{version}}/preloader-v{{version}}-windows-x64.zip"]
@@ -22,6 +25,9 @@ place = [{ src = "bin/PreLoader.dll", dest = "PreLoader.dll" }]
 [[variants.""]]
 side = "client"
 platform = "win-x64"
+
+[variants."".deps]
+"@library" = "*"
 
 [[variants."".assets]]
 type = "zip"
