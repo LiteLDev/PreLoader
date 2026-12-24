@@ -1,22 +1,22 @@
-#include "pl/Hook.h"
+#include "pl/internal/Internal.h"
+#include "pl/internal/Logger.h"
 
 #include <cstring>
-#include <memory>
 #include <mutex>
 #include <set>
-#include <unordered_map>
+#include "parallel_hashmap/phmap.h"
 
 #include <windows.h>
 
-#include <memoryapi.h>
-#include <minwindef.h>
-#include <processthreadsapi.h>
-#include <winerror.h>
-#include <winnt.h>
-
+#ifndef _AMD64_
+#define _AMD64_
+#endif
 #include "detours/detours.h"
 
-namespace pl::hook {
+namespace {
+
+using FuncPtr = void*;
+void setThunkTarget(FuncPtr thunk, FuncPtr target);
 
 struct HookElement {
     FuncPtr  detour{};
@@ -24,7 +24,7 @@ struct HookElement {
     int      priority{};
     int      id{};
 
-    bool operator<(const HookElement& other) const {
+    bool operator<(HookElement const& other) const {
         if (priority != other.priority) return priority < other.priority;
         return id < other.id;
     }
@@ -36,105 +36,162 @@ struct HookData {
     FuncPtr               start{};
     FuncPtr               thunk{};
     int                   hookId{};
+    int                   options{};
     std::set<HookElement> hooks{};
 
-    inline ~HookData() {
-        if (this->thunk != nullptr) {
-            VirtualFree(this->thunk, 0, MEM_RELEASE);
-            this->thunk = nullptr;
+    ~HookData() {
+        if (thunk) {
+            VirtualFree(thunk, 0, MEM_RELEASE);
+            thunk = nullptr;
         }
     }
 
-    inline void updateCallList() {
+    void updateCallList() {
+        FuncPtr newStart = origin;
         FuncPtr* last = nullptr;
-        for (auto& item : this->hooks) {
+        for (auto& item : hooks) {
             if (last == nullptr) {
-                this->start = item.detour;
-                last        = item.originalFunc;
+                newStart = item.detour;
+                last     = item.originalFunc;
             } else {
-                *last = item.detour;
-                last  = item.originalFunc;
+                if (last) *last = item.detour;
+                last = item.originalFunc;
             }
         }
-        if (last == nullptr) this->start = this->origin;
-        else *last = this->origin;
+        if (last != nullptr) {
+            *last = origin;
+        }
+        start = newStart;
+        setThunkTarget(thunk, newStart);
     }
 
-    inline int incrementHookId() { return ++hookId; }
+    int nextHookId() { return ++hookId; }
 };
 
-std::unordered_map<FuncPtr, std::shared_ptr<HookData>> hooks{};
+phmap::flat_hash_map<FuncPtr, HookData*> g_hooks;
+std::mutex                              g_hooksMutex;
 
-std::mutex hooksMutex{};
+constexpr size_t kThunkSize = 16;
 
-FuncPtr createThunk(FuncPtr* target) {
-    constexpr auto THUNK_SIZE            = 18;
-    unsigned char  thunkData[THUNK_SIZE] = {0};
-    // generate a thunk:
-    // mov rax hooker1
-    thunkData[0] = 0x48;
-    thunkData[1] = 0xB8;
-    memcpy(thunkData + 2, &target, sizeof(FuncPtr*));
-    // mov rax [rax]
-    thunkData[10] = 0x48;
-    thunkData[11] = 0x8B;
-    thunkData[12] = 0x00;
-    // jmp rax
-    thunkData[13] = 0xFF;
-    thunkData[14] = 0xE0;
-
-    auto thunk = VirtualAlloc(nullptr, THUNK_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    memcpy(thunk, thunkData, THUNK_SIZE);
-    DWORD dummy;
-    VirtualProtect(thunk, THUNK_SIZE, PAGE_EXECUTE_READ, &dummy);
-    return thunk;
+void* createThunk(FuncPtr initialTarget) {
+    // ff 25 02 00 00 00   jmp qword ptr [rip+2]
+    // 90 90               nop padding for 8-byte aligned target slot
+    // <8-byte target>     updated dynamically as the hook chain changes
+    auto* mem = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE,
+                     PAGE_EXECUTE_READWRITE));
+    if (!mem) return nullptr;
+    uint8_t code[kThunkSize] = {0xFF, 0x25, 0x02, 0x00, 0x00, 0x00,
+                                0x90, 0x90};
+    std::memcpy(code + 8, &initialTarget, sizeof(initialTarget));
+    std::memcpy(mem, code, sizeof(code));
+    FlushInstructionCache(GetCurrentProcess(), mem, sizeof(code));
+    return mem;
 }
 
-int processHook(FuncPtr target, FuncPtr detour, FuncPtr* originalFunc) {
+void setThunkTarget(FuncPtr thunk, FuncPtr target) {
+    if (!thunk) return;
+    auto* slot = reinterpret_cast<volatile LONG64*>(
+        static_cast<uint8_t*>(thunk) + 8);
+    InterlockedExchange64(slot, static_cast<LONG64>(reinterpret_cast<intptr_t>(target)));
+    FlushInstructionCache(GetCurrentProcess(), thunk, kThunkSize);
+}
+
+int attachHook(FuncPtr target, FuncPtr detour, FuncPtr* outOrigin) {
     FuncPtr tmp = target;
-    DetourTransactionBegin();
-    DetourUpdateThread(GetCurrentThread());
-    int rv = DetourAttach(&tmp, detour);
-    DetourTransactionCommit();
-    *originalFunc = tmp;
-    return rv;
+    LONG    rv  = DetourTransactionBegin();
+    if (rv != NO_ERROR) return (int)rv;
+    rv = DetourUpdateThread(GetCurrentThread());
+    if (rv == NO_ERROR) rv = DetourAttach(&tmp, detour);
+    if (rv == NO_ERROR) rv = DetourTransactionCommit();
+    else DetourTransactionAbort();
+    if (rv == NO_ERROR) {
+        *outOrigin = tmp;
+    }
+    return (int)rv;
 }
 
-[[maybe_unused]] int pl_hook(FuncPtr target, FuncPtr detour, FuncPtr* originalFunc, Priority priority) {
-    std::lock_guard lock(hooksMutex);
-    auto            it = hooks.find(target);
-    if (it != hooks.end()) {
-        auto hookData = it->second;
-        hookData->hooks.insert({detour, originalFunc, priority, hookData->incrementHookId()});
-        hookData->updateCallList();
+int hookImpl(FuncPtr target, FuncPtr detour, FuncPtr* originalFunc,
+             int priority, int options) {
+    if (!target || !detour || !originalFunc) return ERROR_INVALID_PARAMETER;
+
+    std::lock_guard<std::mutex> lock(g_hooksMutex);
+
+    auto it = g_hooks.find(target);
+    if (it != g_hooks.end()) {
+        HookData* hd = it->second;
+        hd->hooks.insert(HookElement{detour, originalFunc, priority, hd->nextHookId()});
+        hd->options |= options;
+        hd->updateCallList();
         return ERROR_SUCCESS;
     }
 
-    auto hookData   = new HookData{target, target, detour, nullptr, {}, {}};
-    hookData->thunk = createThunk(&hookData->start);
-    hookData->hooks.insert({detour, originalFunc, priority, hookData->incrementHookId()});
-    auto ret = processHook(target, hookData->thunk, &hookData->origin);
-    if (ret) {
-        delete hookData;
-        return ret;
+    auto* hd = new HookData();
+    hd->target  = target;
+    hd->options = options;
+    hd->hooks.insert(HookElement{detour, originalFunc, priority, hd->nextHookId()});
+
+    hd->start  = detour;
+    hd->origin = target;
+    hd->thunk  = createThunk(hd->start);
+    if (!hd->thunk) {
+        delete hd;
+        return ERROR_NOT_ENOUGH_MEMORY;
     }
-    hookData->updateCallList();
-    hooks.emplace(target, std::shared_ptr<HookData>(hookData));
+
+    FuncPtr origin = nullptr;
+    int rv = attachHook(target, hd->thunk, &origin);
+    if (rv != ERROR_SUCCESS) {
+        pl::log::error("pl_hook failed for target %p detour %p (error %d)",
+                   target, detour, rv);
+        delete hd;
+        return rv;
+    }
+
+    hd->origin = origin;
+    hd->updateCallList();
+    g_hooks.emplace(target, hd);
     return ERROR_SUCCESS;
 }
 
-[[maybe_unused]] bool pl_unhook(FuncPtr target, FuncPtr detour) {
-    std::lock_guard lock(hooksMutex);
-    auto            hookDataIter = hooks.find(target);
-    if (hookDataIter == hooks.end()) { return false; }
-    auto& hookData = hookDataIter->second;
-    for (auto it = hookData->hooks.begin(); it != hookData->hooks.end(); ++it) {
-        if (it->detour != detour) continue;
-        hookData->hooks.erase(it);
-        hookData->updateCallList();
+} // namespace
+
+extern "C" {
+
+int pl_hook(void* target, void* detour, void** originalFunc, int priority) {
+    return hookImpl(target, detour, originalFunc, priority, 0);
+}
+
+int pl_hook_ex(void* target, void* detour, void** originalFunc,
+               int priority, int options) {
+    return hookImpl(target, detour, originalFunc, priority, options);
+}
+
+bool pl_unhook(void* target, void* detour) {
+    if (!target || !detour) return false;
+    std::lock_guard<std::mutex> lock(g_hooksMutex);
+    auto it = g_hooks.find(target);
+    if (it == g_hooks.end()) return false;
+    HookData* hd = it->second;
+    for (auto hit = hd->hooks.begin(); hit != hd->hooks.end(); ++hit) {
+        if (hit->detour != detour) continue;
+        hd->hooks.erase(hit);
+        hd->updateCallList();
         return true;
     }
     return false;
 }
 
-} // namespace pl::hook
+bool pl_hook_options(void* target, int options, bool replace) {
+    if (!target) return false;
+    std::lock_guard<std::mutex> lock(g_hooksMutex);
+    auto it = g_hooks.find(target);
+    if (it == g_hooks.end()) return false;
+    HookData* hd = it->second;
+    if (hd->hooks.empty()) return false;
+    if (replace) hd->options = options;
+    else hd->options |= options;
+    return true;
+}
+
+} // extern "C"

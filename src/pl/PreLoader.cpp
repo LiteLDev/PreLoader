@@ -1,132 +1,156 @@
-﻿#include "pl/PreLoader.h"
+#include "pl/internal/Internal.h"
+#include "pl/dependency/DependencyWalker.h"
+#include "pl/internal/Logger.h"
 
-#include <cstddef>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <set>
 #include <string>
-#include <string_view>
-
-#include "pl/Config.h"
-#include "pl/dependency/DependencyWalker.h"
-#include "pl/internal/Logger.h"
-#include "pl/internal/StringUtils.h"
 
 #include "nlohmann/json.hpp"
+#include <vector>
 
 #include <windows.h>
 
-#include <consoleapi.h>
-#include <consoleapi2.h>
-#include <errhandlingapi.h>
-#include <libloaderapi.h>
-#include <minwindef.h>
-#include <processenv.h>
-#include <winbase.h>
-#include <winnls.h>
-#include <winnt.h>
 
 namespace pl {
-namespace fs = std::filesystem;
+namespace {
 
-bool loadLibrary(std::string const& libName, bool showFailInfo = true) {
-    if (LoadLibraryW(pl::utils::str2wstr(libName).c_str())) {
-        Info("{} Loaded.", pl::utils::u8str2str(std::filesystem::path(libName).stem().u8string()));
+std::wstring utf8_to_wide(std::string const& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), out.data(), n);
+    return out;
+}
+
+std::filesystem::path get_main_module_path() {
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        DWORD n = GetModuleFileNameW(nullptr, buf.data(), (DWORD)buf.size());
+        if (n == 0) return {};
+        if (n < buf.size() - 1) {
+            buf.resize(n);
+            return std::filesystem::path(buf);
+        }
+        buf.resize(buf.size() * 2);
+    }
+}
+
+bool load_library_w(std::filesystem::path const& path, std::string const& displayName) {
+    HMODULE mod = LoadLibraryW(path.c_str());
+    if (mod) {
+        log::info("Loaded %s", displayName.c_str());
         return true;
     }
-    if (showFailInfo) {
-        DWORD error_message_id = GetLastError();
-        Error("Can't load {}", libName);
-        Error("Error code: {}", error_message_id);
-        LPWSTR message_buffer = nullptr;
-        FormatMessage(
-            FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM,
-            nullptr,
-            error_message_id,
-            NULL,
-            (LPWSTR)&message_buffer,
-            NULL,
-            nullptr
-        );
-        auto message = pl::utils::wstr2str(message_buffer);
-        message.erase(message.find_last_not_of(" \n\r\t") + 1);
-        Error("{}", message);
-        if (error_message_id == 126 || error_message_id == 127) {
-            Error("Analyzing dependency, please wait for a while...");
-            Error("Dependency diagnostic:\n{}", dependency_walker::pl_diagnostic_dependency_string(libName));
+    DWORD err = GetLastError();
+    log::error("Can't load %s (path: %ls)", displayName.c_str(), path.c_str());
+    log::error("Error code: %lu", (unsigned long)err);
+    wchar_t* msg = nullptr;
+    DWORD n = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+                                 FORMAT_MESSAGE_IGNORE_INSERTS,
+                             nullptr, err, 0, (LPWSTR)&msg, 0, nullptr);
+    if (n && msg) {
+        std::wstring w(msg, n);
+        while (!w.empty() && (w.back() == L'\r' || w.back() == L'\n' || w.back() == L' ')) w.pop_back();
+        int m = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+        if (m > 0) {
+            std::string u((size_t)m, '\0');
+            WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), u.data(), m, nullptr, nullptr);
+            log::error("%s", u.c_str());
         }
-        LocalFree(message_buffer);
+        LocalFree(msg);
+    }
+    if (err == 126 || err == 127) {
+        log::error("Analyzing dependency, please wait...");
+        auto diagnostic = dependency_walker::pl_diagnostic_dependency_string(path);
+        if (!diagnostic.empty()) {
+            log::error("Dependency diagnostic:\n%s", diagnostic.c_str());
+        }
     }
     return false;
 }
+
 void loadPreloadNativeMods() {
-    namespace fs     = std::filesystem;
-    fs::path modsDir = (char8_t const*)(pl_mods_path);
-    try {
-        for (const auto& entry : fs::directory_iterator(modsDir)) {
-            if (!entry.is_directory()) { continue; }
-            fs::path manifestPath = entry.path() / "manifest.json";
-            if (!fs::exists(manifestPath)) { continue; }
-            std::ifstream manifestFile(manifestPath);
-            if (manifestFile) {
-                try {
-                    nlohmann::json manifestJson;
-                    manifestFile >> manifestJson;
-                    std::string type = manifestJson["type"];
-                    if (type == pl_mod_manager_name) {
-                        std::string modName  = manifestJson["name"];
-                        std::string modEntry = manifestJson["entry"];
-                        Info("Preloading: {} <{}>", modName, modEntry);
-                        modEntry = (entry.path() / modEntry).string();
-                        if (!fs::exists(modEntry)) {
-                            Error("Entry not exists: {}", modEntry);
-                            continue;
-                        }
-                        loadLibrary(modEntry);
-                    }
-                } catch (const nlohmann::json::parse_error& e) { Error("Error parsing manifest file: {}", e.what()); }
-            }
+    namespace fs = std::filesystem;
+
+    std::wstring mods_wide = utf8_to_wide(pl_mods_path ? pl_mods_path : "./mods/");
+    if (mods_wide.empty()) mods_wide = L"./mods/";
+    fs::path modsDir(mods_wide);
+
+    std::error_code ec;
+    fs::directory_iterator it(modsDir, ec);
+    fs::directory_iterator end;
+    if (ec) {
+        log::warn("Mods directory not accessible: %ls", modsDir.c_str());
+        return;
+    }
+
+    for (; it != end; it.increment(ec)) {
+        if (ec) break;
+        std::error_code ec2;
+        if (!it->is_directory(ec2) || ec2) continue;
+
+        fs::path manifestPath = it->path() / L"manifest.json";
+        if (!fs::exists(manifestPath, ec2) || ec2) continue;
+
+        std::ifstream in(manifestPath);
+        if (!in) continue;
+        nlohmann::json manifest;
+        try {
+            in >> manifest;
+        } catch (...) {
+            continue;
         }
-    } catch (...) {}
+        if (!manifest.contains("type") || !manifest["type"].is_string()) continue;
+        std::string type = manifest["type"].get<std::string>();
+        if (type != pl_mod_manager_name) continue;
+        std::string modName = manifest.value("name", std::string{});
+        if (!manifest.contains("entry") || !manifest["entry"].is_string()) continue;
+        std::string modEntry = manifest["entry"].get<std::string>();
+
+        fs::path entryPath = it->path() / utf8_to_wide(modEntry);
+        if (!fs::exists(entryPath, ec2) || ec2) {
+            log::error("Entry not exists: %ls", entryPath.c_str());
+            continue;
+        }
+        log::info("Preloading: %s <%s>", modName.c_str(), modEntry.c_str());
+        load_library_w(entryPath, modName.empty() ? modEntry : modName);
+    }
 }
-void loadConfig();
 
 void init() {
     loadConfig();
-    pl::symbol_provider::init();
+    symbol_provider::init();
     loadPreloadNativeMods();
 }
+
+} // namespace
 } // namespace pl
 
-void openConsole() {
-    AllocConsole();
-    SetConsoleTitleA("Debug Console");
-    HANDLE hCon = GetStdHandle(STD_OUTPUT_HANDLE);
-    INT    hCrt = _open_osfhandle((intptr_t)hCon, _O_TEXT);
-    FILE*  hf   = _fdopen(hCrt, "w");
-    setvbuf(hf, NULL, _IONBF, 0);
-    *stdout = *hf;
-    freopen("CONOUT$", "w+t", stdout);
-}
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
+    (void)reserved;
+    if (reason != DLL_PROCESS_ATTACH) return TRUE;
 
-[[maybe_unused]] BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved) {
-    if (ul_reason_for_call != DLL_PROCESS_ATTACH) return TRUE;
+    DisableThreadLibraryCalls(hModule);
 
-    auto mainExe = pl::utils::getModulePath(nullptr).value();
-#ifdef PL_DEBUG
-    if (mainExe.filename() == L"Minecraft.Windows.exe") openConsole();
-#endif
     SetConsoleCP(CP_UTF8);
     SetConsoleOutputCP(CP_UTF8);
-    DWORD mode;
-    GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &mode);
-    SetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+    DWORD mode = 0;
+    if (GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &mode)) {
+        SetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE),
+                       mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+    }
 
-    // Change current working dir to current module path to make sure we can load mods correctly
-    SetCurrentDirectoryW(mainExe.parent_path().c_str());
+    auto mainExe = pl::get_main_module_path();
+    if (!mainExe.empty()) {
+        SetCurrentDirectoryW(mainExe.parent_path().c_str());
+    }
 
-    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX | SEM_NOALIGNMENTFAULTEXCEPT);
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX |
+                 SEM_NOOPENFILEERRORBOX | SEM_NOALIGNMENTFAULTEXCEPT);
+
     pl::init();
     return TRUE;
 }
