@@ -28,6 +28,18 @@
  *   [0x28 + vector_size, size - 0x20) encrypted zero padding
  *   [size - 0x20, size) 32-byte encrypted trailer
  *
+ * Plaintext magic blobs use `MBPL` in bytes 0..3 and retain bytes 4..11.
+ * Their metadata and region payloads are plaintext; Region B values are RVAs.
+ * The final 32 bytes are an HMAC-SHA3-256 over the plaintext container.
+ * The `MBEL` encrypted variant stores the same RVA records and is used by the
+ * converter so re-encryption does not apply the legacy record decoder twice.
+ *
+ * Plaintext magic blobs use `MBPL` in bytes 0..3 and retain bytes 4..11.
+ * Their metadata and region payloads are plaintext; Region B values are RVAs.
+ * The final 32 bytes are an HMAC-SHA3-256 over the plaintext container.
+ * The `MBEL` encrypted variant stores the same RVA records and is used by the
+ * converter so re-encryption does not apply the legacy record decoder twice.
+ *
  * blob_decrypt() XORs the continuous custom ChaCha20 stream over
  * [0x14, size).  The metadata occupies stream bytes [0,20); the payload
  * therefore starts at stream offset 20 (file offset 0x28).
@@ -119,6 +131,10 @@ bool blob_gettext(void*& buffer, size_t& size);
  * failure.
  */
 bool blob_decrypt(void* buffer, size_t size, const void* text, size_t text_size);
+
+/** Convert between authenticated plaintext magic blobs and encrypted blobs. */
+bool blob_is_plaintext(const void* buffer, size_t size);
+bool blob_encrypt(void* buffer, size_t size, const void* text, size_t text_size);
 
 // ---------------------------------------------------------------------------
 // bedrock_runtime_data
