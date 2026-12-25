@@ -30,3 +30,21 @@ target("PreLoader")
     if is_mode("debug") then
         add_defines("PL_DEBUG")
     end
+
+target("magicblob-crypto")
+    set_kind("binary")
+    set_languages("c++20")
+    add_includedirs("./src", "./src/magic_blob", "./tools")
+    add_files("tools/magicblob_crypto.cpp", "src/magic_blob/magic_blob.cpp", "src/magic_blob/crypto/*.cpp")
+
+target("magicblob-cryto")
+    set_kind("binary")
+    set_languages("c++20")
+    add_includedirs("./src", "./src/magic_blob", "./tools")
+    add_files("tools/magicblob_crypto.cpp", "src/magic_blob/magic_blob.cpp", "src/magic_blob/crypto/*.cpp")
+
+target("magicblob-export")
+    set_kind("binary")
+    set_languages("c++20")
+    add_includedirs("./src", "./src/magic_blob", "./tools")
+    add_files("tools/magicblob_export.cpp", "src/magic_blob/magic_blob.cpp", "src/magic_blob/crypto/*.cpp")
