@@ -201,6 +201,39 @@ bool blob_decrypt(void* buffer, size_t size, const void* text, size_t text_size)
     return true;
 }
 
+bool blob_encrypt(void* buffer, size_t size, const void* text, size_t text_size) {
+    if (!buffer || size < kHeaderSize + kTrailerSize || (!text && text_size)) return false;
+    auto* p = static_cast<uint8_t*>(buffer);
+    if (std::memcmp(p, kMagic, sizeof(kMagic)) != 0) return false;
+    parsed_layout layout;
+    if (!parse_metadata(p + kMetaOffset, layout) ||
+        layout.vector_size > size - kHeaderSize - kTrailerSize) return false;
+    const uint64_t tag = rd64(p + 0x0c);
+    uint8_t binding[32];
+    magic_blob::compute_host_binding(static_cast<const uint8_t*>(text), text_size, binding);
+    magic_blob::runtime_stream_object streams[3];
+    magic_blob::derive_stream_objects(tag, binding, streams);
+    const uint8_t sid[3] = {0, 2, 3};
+    const uint64_t bases[3] = {0, layout.b_offset, layout.c_offset};
+    const uint64_t counts[3] = {layout.a_blocks, layout.b_blocks, layout.c_blocks};
+    for (unsigned r = 0; r < 3; ++r) {
+        uint8_t key[72];
+        std::memcpy(key, streams[r].cipher_key, 64);
+        std::memcpy(key + 64, &streams[r].parity, 8);
+        for (uint64_t i = 0; i < counts[r]; ++i) {
+            auto* block = p + kHeaderSize + bases[r] + i * kBlockSize;
+            magic_blob::block_transform_xor(block, magic_blob::kRegionBlockPayload,
+                key, tag, (uint64_t(sid[r]) << 56) ^ i, 0);
+            magic_blob::compute_region_block_mac(block, streams[r].hmac_key,
+                tag, sid[r], i, block + magic_blob::kRegionBlockPayload);
+        }
+    }
+    magic_blob::chacha20_custom_xor(tag, 0, p + kMetaOffset, p + kMetaOffset,
+                                  size - kMetaOffset - kTrailerSize);
+    magic_blob::compute_container_mac(p, size, tag, p + size - kTrailerSize);
+    return true;
+}
+
 bool blob_load_symbol_index(void* buffer, size_t size, bedrock_runtime_data*& data) {
     data = nullptr;
     if (!buffer || size < kHeaderSize + kTrailerSize) return false;

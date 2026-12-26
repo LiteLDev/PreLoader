@@ -52,6 +52,9 @@ static_assert(sizeof(runtime_stream_object) == 0x108, "stream object size");
  */
 bool verify_container_mac(const uint8_t* file, size_t size, uint64_t tag);
 
+/** Compute the original-format container MAC over file[0..size-32). */
+void compute_container_mac(const uint8_t* file, size_t size, uint64_t tag, uint8_t mac[32]);
+
 /**
  * Host binding value B32:
  *   B32 = SHA3-256(P32 || host_main_module_.text[VirtualSize])

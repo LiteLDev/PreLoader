@@ -269,8 +269,7 @@ void derive_outer_key(uint64_t tag, uint8_t out_key64[64]) {
     hash_concat_sha3_512(out_key64, KDF_C32B, 32, L_OUTER_AUTH, 27, tagb, 8);
 }
 
-bool verify_container_mac(const uint8_t* file, size_t size, uint64_t tag) {
-    if (!file || size < 0x48) return false;
+void compute_container_mac(const uint8_t* file, size_t size, uint64_t tag, uint8_t mac[32]) {
     uint8_t key64[64];
     derive_outer_key(tag, key64);
 
@@ -282,8 +281,14 @@ bool verify_container_mac(const uint8_t* file, size_t size, uint64_t tag) {
     sha3_256(msg, 16 + body_len, digest);
     delete[] msg;
 
-    uint8_t mac[32];
     hmac_sha3_256(key64, 64, digest, 32, mac);
+}
+
+bool verify_container_mac(const uint8_t* file, size_t size, uint64_t tag) {
+    if (!file || size < 0x48) return false;
+    const size_t body_len = size - 32;
+    uint8_t mac[32];
+    compute_container_mac(file, size, tag, mac);
     uint8_t diff = 0;
     for (int i = 0; i < 32; ++i) diff |= (uint8_t)(mac[i] ^ file[body_len + i]);
     return diff == 0;

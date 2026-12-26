@@ -50,6 +50,10 @@ void block_keystream(uint8_t out[64], const uint8_t key72[72],
                      uint64_t tag, uint64_t nonce, uint64_t counter);
 
 /** Verify the 32-byte frame MAC of a 0xFE0-byte vector block. */
+void compute_region_block_mac(const uint8_t* block, const uint8_t hmac_key[64],
+                              uint64_t file_tag, uint8_t sid, uint64_t block_index,
+                              uint8_t mac[32]);
+
 bool verify_region_block_mac(const uint8_t block[kRegionBlockSize],
                              const uint8_t hmac_key[64],
                              uint64_t file_tag, uint8_t sid,

@@ -120,6 +120,12 @@ bool blob_gettext(void*& buffer, size_t& size);
  */
 bool blob_decrypt(void* buffer, size_t size, const void* text, size_t text_size);
 
+/**
+ * Encrypt an original-layout image with encoded (not fixed-up) record values.
+ * Recomputes frame/container MACs and retains the original magic/version.
+ */
+bool blob_encrypt(void* buffer, size_t size, const void* text, size_t text_size);
+
 // ---------------------------------------------------------------------------
 // bedrock_runtime_data
 // ---------------------------------------------------------------------------

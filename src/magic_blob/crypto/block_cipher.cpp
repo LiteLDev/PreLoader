@@ -209,10 +209,10 @@ void block_transform_xor(uint8_t* buf, size_t len, const uint8_t key72[72],
     }
 }
 
-bool verify_region_block_mac(const uint8_t block[kRegionBlockSize],
+void compute_region_block_mac(const uint8_t* block,
                              const uint8_t hmac_key[64],
                              uint64_t file_tag, uint8_t sid,
-                             uint64_t block_index) {
+                             uint64_t block_index, uint8_t mac[32]) {
     uint8_t header[40];
     std::memcpy(header, "MBFRAME2", 8);
     for (int i = 0; i < 8; ++i) header[8 + i] = (uint8_t)(file_tag >> (8 * i));
@@ -232,8 +232,14 @@ bool verify_region_block_mac(const uint8_t block[kRegionBlockSize],
         sha3_256(msg, 40 + kRegionBlockPayload, digest);
         delete[] msg;
     }
-    uint8_t mac[32];
     hmac_sha3_256(hmac_key, 64, digest, 32, mac);
+}
+
+bool verify_region_block_mac(const uint8_t block[kRegionBlockSize],
+                             const uint8_t hmac_key[64], uint64_t file_tag,
+                             uint8_t sid, uint64_t block_index) {
+    uint8_t mac[32];
+    compute_region_block_mac(block, hmac_key, file_tag, sid, block_index, mac);
     uint8_t diff = 0;
     for (int i = 0; i < 32; ++i) diff |= (uint8_t)(mac[i] ^ block[kRegionBlockPayload + i]);
     return diff == 0;
