@@ -22,12 +22,6 @@ const uint8_t kMagic[12] = {
     0x0b, 0x0e, 0x0b, 0x6f, 0x66, 0x42, 0x44, 0x53,
     0x02, 0x00, 0x00, 0x00,
 };
-const uint8_t kPlainMagic[12] = {
-    'M', 'B', 'P', 'L', 0x66, 0x42, 0x44, 0x53, 0x02, 0x00, 0x00, 0x00,
-};
-const uint8_t kRvaEncryptedMagic[12] = {
-    'M', 'B', 'E', 'L', 0x66, 0x42, 0x44, 0x53, 0x02, 0x00, 0x00, 0x00,
-};
 
 uint32_t rd32(const uint8_t* p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
@@ -58,65 +52,6 @@ bool parse_metadata(const uint8_t* meta20, parsed_layout& L) {
     L.c_offset = (L.a_blocks + L.b_blocks) * kBlockSize;
     L.vector_size = (L.a_blocks + L.b_blocks + L.c_blocks) * kBlockSize;
     return L.a_blocks != 0 && L.b_blocks != 0 && L.c_blocks != 0;
-}
-
-bool verify_plain_mac(const uint8_t* p, size_t size) {
-    if (size < 0x48) return false;
-    uint8_t key[64], digest[32], mac[32];
-    magic_blob::derive_outer_key(rd64(p + 0x0c), key);
-    const char domain[] = "BMB/v3/plain-container";
-    const size_t body = size - 32;
-    uint8_t* msg = new uint8_t[sizeof(domain) - 1 + body];
-    std::memcpy(msg, domain, sizeof(domain) - 1);
-    std::memcpy(msg + sizeof(domain) - 1, p, body);
-    magic_blob::sha3_256(msg, sizeof(domain) - 1 + body, digest);
-    delete[] msg;
-    magic_blob::hmac_sha3_256(key, sizeof(key), digest, sizeof(digest), mac);
-    uint8_t diff = 0;
-    for (size_t i = 0; i < sizeof(mac); ++i) diff |= mac[i] ^ p[body + i];
-    return diff == 0;
-}
-
-void write_plain_mac(uint8_t* p, size_t size) {
-    uint8_t key[64], digest[32];
-    magic_blob::derive_outer_key(rd64(p + 0x0c), key);
-    const char domain[] = "BMB/v3/plain-container";
-    const size_t body = size - 32;
-    uint8_t* msg = new uint8_t[sizeof(domain) - 1 + body];
-    std::memcpy(msg, domain, sizeof(domain) - 1);
-    std::memcpy(msg + sizeof(domain) - 1, p, body);
-    magic_blob::sha3_256(msg, sizeof(domain) - 1 + body, digest);
-    delete[] msg;
-    magic_blob::hmac_sha3_256(key, sizeof(key), digest, sizeof(digest), p + body);
-}
-
-void write_frame_mac(uint8_t* block, const uint8_t key[64], uint64_t tag,
-                     uint8_t sid, uint64_t index) {
-    uint8_t msg[8 + 8 + 8 + 8 + 8 + magic_blob::kRegionBlockPayload];
-    std::memcpy(msg, "MBFRAME2", 8);
-    for (int i = 0; i < 8; ++i) msg[8 + i] = uint8_t(tag >> (8 * i));
-    msg[16] = sid;
-    std::memset(msg + 17, 0, 7);
-    for (int i = 0; i < 8; ++i) msg[24 + i] = uint8_t(index >> (8 * i));
-    const uint64_t payload_size = magic_blob::kRegionBlockPayload;
-    for (int i = 0; i < 8; ++i) msg[32 + i] = uint8_t(payload_size >> (8 * i));
-    std::memcpy(msg + 40, block, magic_blob::kRegionBlockPayload);
-    uint8_t digest[32];
-    magic_blob::sha3_256(msg, sizeof(msg), digest);
-    magic_blob::hmac_sha3_256(key, 64, digest, 32, block + magic_blob::kRegionBlockPayload);
-}
-
-void write_container_mac(uint8_t* p, size_t size) {
-    uint8_t key[64], digest[32];
-    magic_blob::derive_outer_key(rd64(p + 0x0c), key);
-    const char domain[] = "BMB/v2/container";
-    const size_t body = size - 32;
-    uint8_t* msg = new uint8_t[sizeof(domain) - 1 + body];
-    std::memcpy(msg, domain, sizeof(domain) - 1);
-    std::memcpy(msg + sizeof(domain) - 1, p, body);
-    magic_blob::sha3_256(msg, sizeof(domain) - 1 + body, digest);
-    delete[] msg;
-    magic_blob::hmac_sha3_256(key, 64, digest, 32, p + body);
 }
 
 // Record fixup: runs after blob_decrypt() and before the runtime object is
@@ -218,12 +153,10 @@ bool blob_file(void*& buffer, size_t& size, const char* filename) {
 }
 
 bool blob_decrypt(void* buffer, size_t size, const void* text, size_t text_size) {
-    uint8_t* p = static_cast<uint8_t*>(buffer);
     if (!buffer || size < kHeaderSize + kTrailerSize) return false;
-    if (std::memcmp(p, kPlainMagic, sizeof(kPlainMagic)) == 0)
-        return verify_plain_mac(p, size);
-    const bool rva_records = std::memcmp(p, kRvaEncryptedMagic, sizeof(kRvaEncryptedMagic)) == 0;
-    if ((!rva_records && std::memcmp(p, kMagic, sizeof(kMagic)) != 0) || (!text && text_size)) return false;
+    if (!text && text_size != 0) return false;
+    uint8_t* p = static_cast<uint8_t*>(buffer);
+    if (std::memcmp(p, kMagic, sizeof(kMagic)) != 0) return false;
 
     uint64_t tag = rd64(p + 0x0c);
     if (!magic_blob::verify_container_mac(p, size, tag)) return false;
@@ -265,45 +198,48 @@ bool blob_decrypt(void* buffer, size_t size, const void* text, size_t text_size)
                                             key72, tag, nonce, 0);
         }
     }
-    if (!rva_records && !fixup_records_in_place(p, size)) return false;
-    std::memcpy(p, kPlainMagic, sizeof(kPlainMagic));
-    write_plain_mac(p, size);
     return true;
 }
 
-bool blob_is_plaintext(const void* buffer, size_t size) {
-    const auto* p = static_cast<const uint8_t*>(buffer);
-    return size >= kHeaderSize + kTrailerSize &&
-           std::memcmp(p, kPlainMagic, sizeof(kPlainMagic)) == 0 && verify_plain_mac(p, size);
-}
-
-bool blob_encrypt(void* buffer, size_t size, const void* text, size_t text_size) {
+bool blob_load_symbol_index(void* buffer, size_t size, bedrock_runtime_data*& data) {
+    data = nullptr;
+    if (!buffer || size < kHeaderSize + kTrailerSize) return false;
     uint8_t* p = static_cast<uint8_t*>(buffer);
-    if (!buffer || size < kHeaderSize + kTrailerSize || (!text && text_size) ||
-        !blob_is_plaintext(buffer, size)) return false;
+    if (std::memcmp(p, kMagic, sizeof(kMagic)) != 0) return false;
+
+    const uint64_t tag = rd64(p + 0x0c);
+    if (!magic_blob::verify_container_mac(p, size, tag)) return false;
+
+    // Outer ChaCha20 stream over metadata + vector + padding (not the MAC).
+    const size_t enc_len = size - kTrailerSize - kMetaOffset;
+    magic_blob::chacha20_custom_xor(tag, 0, p + kMetaOffset, p + kMetaOffset, enc_len);
+
     parsed_layout L;
     if (!parse_metadata(p + kMetaOffset, L)) return false;
-    const uint64_t tag = rd64(p + 0x0c);
-    uint8_t b32[32];
-    magic_blob::compute_host_binding(static_cast<const uint8_t*>(text), text_size, b32);
-    magic_blob::runtime_stream_object streams[3];
-    magic_blob::derive_stream_objects(tag, b32, streams);
-    const uint8_t sids[3] = {0, 2, 3};
-    const uint64_t bases[3] = {0, L.b_offset, L.c_offset};
-    const uint64_t counts[3] = {L.a_blocks, L.b_blocks, L.c_blocks};
-    for (int r = 0; r < 3; ++r) for (uint64_t b = 0; b < counts[r]; ++b) {
-        uint8_t* block = p + kHeaderSize + bases[r] + b * kBlockSize;
-        uint8_t key72[72];
-        std::memcpy(key72, streams[r].cipher_key_copy, 64);
-        std::memcpy(key72 + 64, &streams[r].parity, 8);
-        magic_blob::block_transform_xor(block, magic_blob::kRegionBlockPayload,
-            key72, tag, (uint64_t(sids[r]) << 56) ^ b, 0);
-        write_frame_mac(block, streams[r].hmac_key_copy, tag, sids[r], b);
+    if (L.vector_size > size - kHeaderSize - kTrailerSize) return false;
+
+    // Region A (symbol name index) is encrypted with a stream derived from
+    // the file tag only, so no host .text binding is required.
+    magic_blob::runtime_stream_object streamA;
+    magic_blob::derive_symbol_index_stream(tag, streamA);
+    uint8_t key72[72];
+    std::memcpy(key72, streamA.cipher_key_copy, 64);
+    std::memcpy(key72 + 64, &streamA.parity, 8);
+    for (uint64_t b = 0; b < L.a_blocks; ++b) {
+        uint8_t* blk = p + kHeaderSize + b * kBlockSize;
+        if (!magic_blob::verify_region_block_mac(blk, streamA.hmac_key_copy, tag, 0, b)) {
+            return false;
+        }
+        magic_blob::block_transform_xor(blk, magic_blob::kRegionBlockPayload,
+                                        key72, tag, b, 0);
     }
-    std::memcpy(p, kRvaEncryptedMagic, sizeof(kRvaEncryptedMagic));
-    magic_blob::chacha20_custom_xor(tag, 0, p + kMetaOffset, p + kMetaOffset,
-        size - kTrailerSize - kMetaOffset);
-    write_container_mac(p, size);
+
+    auto* obj = new bedrock_runtime_data();
+    if (!obj->init(buffer, size)) {
+        delete obj;
+        return false;
+    }
+    data = obj;
     return true;
 }
 
@@ -314,8 +250,7 @@ bool bedrock_runtime_data::init(void* buffer, size_t size) {
         return false;
     }
     const uint8_t* p = static_cast<const uint8_t*>(buffer);
-    const bool plain = std::memcmp(p, kPlainMagic, sizeof(kPlainMagic)) == 0;
-    if (!plain && std::memcmp(p, kMagic, sizeof(kMagic)) != 0) {
+    if (std::memcmp(p, kMagic, sizeof(kMagic)) != 0) {
         last_error_ = "bad magic/version (was blob_decrypt called?)";
         return false;
     }
@@ -369,10 +304,9 @@ bool bedrock_runtime_data::init(void* buffer, size_t size) {
 
 bool blob_load(bedrock_runtime_data*& data, void* buffer, size_t size) {
     data = nullptr;
-    const bool plain = buffer && size >= sizeof(kPlainMagic) &&
-        std::memcmp(buffer, kPlainMagic, sizeof(kPlainMagic)) == 0;
-    // Legacy encrypted blobs store encoded values; plaintext-v3 blobs store RVAs.
-    if (!plain && !fixup_records_in_place(static_cast<uint8_t*>(buffer), size))
+    // Decryption is complete; perform record fixup (encoded value -> RVA)
+    // before generating the runtime data object.
+    if (!fixup_records_in_place(static_cast<uint8_t*>(buffer), size))
         return false;
     auto* obj = new bedrock_runtime_data();
     if (!obj->init(buffer, size)) {
@@ -518,6 +452,58 @@ bool bedrock_runtime_data::symbol_lookup(std::string_view name,
     result.record_index = record_idx;
     if (out) *out = result;
     return true;
+}
+
+bool bedrock_runtime_data::symbol_exists(std::string_view name) const {
+    if (!vector || regions.a_blocks == 0) {
+        last_error_ = "runtime data not loaded";
+        return false;
+    }
+    if (name.size() > (1u << 20)) {
+        last_error_ = "symbol name too long";
+        return false;
+    }
+
+    const uint64_t key = magic_blob::compute_symbol_key(name.data(), name.size(), meta.salt);
+    const uint64_t total_slots = 480ull * regions.a_blocks;
+    const uint64_t initial = splitmix64_mix(key ^ tag ^ symbol_seed0_q0) % total_slots;
+
+    uint8_t blk[magic_blob::kRegionBlockPayload];
+    uint64_t cur_block = UINT64_MAX;
+    uint8_t bitmap_a[60] = {};
+    uint8_t bitmap_b[60] = {};
+    for (uint64_t step = 0; step < total_slots; ++step) {
+        uint64_t gslot = initial + step;
+        if (gslot >= total_slots) gslot -= total_slots;
+        const uint64_t block = gslot / 480;
+        const uint32_t slot_in_block = (uint32_t)(gslot % 480);
+
+        if (block != cur_block) {
+            if (!read_region_block(0, regions.a_offset, block, blk)) {
+                last_error_ = "failed to read Region A block";
+                return false;
+            }
+            std::memcpy(bitmap_a, blk + 0xF00, 60);
+            std::memcpy(bitmap_b, blk + 0xF3C, 60);
+            cur_block = block;
+        }
+
+        if (!bit_get(bitmap_a, slot_in_block)) {
+            last_error_ = "symbol not found";
+            return false;
+        }
+        uint64_t slot_key;
+        std::memcpy(&slot_key, blk + 8ull * slot_in_block, 8);
+        if (slot_key == key) {
+            if (!bit_get(bitmap_b, slot_in_block)) {
+                last_error_ = "symbol slot has no valid record";
+                return false;
+            }
+            return true;
+        }
+    }
+    last_error_ = "symbol not found";
+    return false;
 }
 
 bool bedrock_runtime_data::symbol_lookup_va(std::string_view name,

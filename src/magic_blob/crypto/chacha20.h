@@ -78,6 +78,14 @@ void derive_stream_objects(uint64_t tag, const uint8_t b32[32],
 /** Derive seed0 = SHA3-512(C64 || "BMB/v2/symbol/index" || tag_le8). */
 void derive_symbol_seed0(uint64_t tag, uint8_t out64[64]);
 
+/**
+ * Derive the Region A (symbol index) stream object from the file tag alone.
+ * Region A does not use host .text binding (B32 is only mixed into streams
+ * B/C), which lets build-time tools check symbol existence without the host
+ * executable.
+ */
+void derive_symbol_index_stream(uint64_t tag, runtime_stream_object& out);
+
 /** Derive the three 64-byte stream seeds (used by derive_stream_objects). */
 void derive_stream_seeds(uint64_t tag, const uint8_t b32[32],
                          uint8_t out_seeds[3][64]);

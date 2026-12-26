@@ -351,4 +351,24 @@ void derive_stream_objects(uint64_t tag, const uint8_t b32[32],
     }
 }
 
+void derive_symbol_index_stream(uint64_t tag, runtime_stream_object& o) {
+    std::memset(&o, 0, sizeof(o));
+    uint8_t seed[64];
+    derive_symbol_seed0(tag, seed);
+    uint8_t hkey[64], ckey[64];
+    hash_concat_sha3_512(hkey, seed, 64, L_FRAME_AUTH, 27);
+    hash_concat_sha3_512(ckey, seed, 64, L_FRAME_ENC, 23);
+    std::memcpy(o.hmac_key, hkey, 64);
+    std::memcpy(o.hmac_key_copy, hkey, 64);
+    std::memcpy(o.cipher_key, ckey, 64);
+    std::memcpy(o.cipher_key_copy, ckey, 64);
+    uint64_t parity = TF_PARITY;
+    for (int q = 0; q < 8; ++q) {
+        uint64_t v;
+        std::memcpy(&v, ckey + 8 * q, 8);
+        parity ^= v;
+    }
+    o.parity = parity;
+}
+
 } // namespace magic_blob
