@@ -1,0 +1,22 @@
+LIBRARY PreLoader
+EXPORTS
+?executable@DualMappingMemoryResource@pl@@QEBAPEAXPEAX_K1@Z = pl_dm_executable
+?getInstance@DualMappingMemoryResource@pl@@SAAEAV12@XZ = pl_dm_getInstance
+?getInstance@RWXMemoryResource@pl@@SAAEAVmemory_resource@pmr@std@@XZ = pl_rwx_getInstance
+    pl_color_log DATA
+    pl_free_lookup_result
+    pl_hook
+    pl_hook_ex
+    pl_hook_options
+    pl_log_level DATA
+    pl_log_path DATA
+    pl_lookup_symbol
+    pl_lookup_symbol_disp
+    pl_mod_manager_name DATA
+    pl_mods_path DATA
+    pl_notice
+    pl_resolve_symbol
+    pl_resolve_symbol_n
+    pl_resolve_symbol_silent
+    pl_resolve_symbol_silent_n
+    pl_unhook
