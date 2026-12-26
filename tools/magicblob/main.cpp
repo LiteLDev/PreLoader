@@ -37,25 +37,67 @@ struct Layout {
     size_t c_slot(size_t i) const { return c_start + (i / 672) * Block + (i % 672) * 6; }
 };
 
-// Return every A slot pointing to each B record. Record identity is array order.
-static std::vector<std::vector<size_t>> record_slots(const Bytes& blob, const Layout& l) {
-    std::vector<std::vector<size_t>> slots(l.records);
-    for (size_t block = 0; block < l.a_blocks; ++block) {
-        const auto* a = blob.data() + Header + block * Block;
-        uint64_t t = u32(a + 0xf78);
-        for (size_t slot = 0; slot < 480; ++slot) {
-            bool used = (a[0xf00 + slot / 8] >> (slot % 8)) & 1;
-            bool mapped = (a[0xf3c + slot / 8] >> (slot % 8)) & 1;
-            if (!mapped) continue;
-            require(used && t < l.records && t / 34 < l.a_blocks, "invalid Region A record mapping");
-            size_t value_offset = Header + (t / 34) * Block + 0xf7c + (t % 34) * 2;
-            ++t;
-            size_t record = u16(blob.data() + value_offset);
-            require(record < l.records, "Region A record number out of range");
-            slots[record].push_back(Header + block * Block + slot * 8);
+// Original layout calculation with all three counts set to the complete key
+// count. The file retains this capacity after B/C records have been filtered.
+static size_t full_file_size(uint32_t count) {
+    const uint64_t n = count;
+    auto ceil_div = [](uint64_t value, uint64_t divisor) { return (value + divisor - 1) / divisor; };
+    unsigned width = 1;
+    while (width < 4 && (n >> (8 * width))) ++width;
+    uint64_t a = ceil_div(n, 360);
+    uint64_t inline_values = std::min(n, a * (68 / width));
+    uint64_t overflow = ceil_div(n - inline_values, Payload / width);
+    uint64_t b = ceil_div(n, 448);
+    uint64_t c = ceil_div(ceil_div(4 * n, 3), Payload / (4 + width));
+    return Header + Block * (a + overflow + b + c) + Mac;
+}
+
+// Recreate keys, both bitmaps, prefix counts and the packed B-record mapping.
+static void write_region_a(Bytes& blob, const Layout& l, const Json& symbols, uint64_t salt) {
+    std::vector<size_t> records(l.a_blocks * 480, l.records);
+    for (size_t i = 0; i < symbols.size(); ++i) {
+        const auto& symbol = symbols[i];
+        if (!symbol.contains("regionA_id")) {
+            require(i < l.records && !symbol.contains("name") && !symbol.contains("key"),
+                    "indexed symbol needs regionA_id");
+            continue;
+        }
+        require(symbol.contains("name") != symbol.contains("key"), "symbol needs exactly one of name/key");
+        if (i >= l.records)
+            require(!symbol.contains("record") && !symbol.contains("type") &&
+                    !symbol.contains("rva") && !symbol.contains("regionC_id"),
+                    "A-only symbol must not contain B/C record fields");
+        size_t id = symbol.at("regionA_id").get<size_t>();
+        require(id < records.size(), "regionA_id out of range");
+        auto* a = blob.data() + Header + (id / 480) * Block;
+        size_t slot = id % 480;
+        uint8_t mask = uint8_t(1u << (slot % 8));
+        require(!(a[0xf00 + slot / 8] & mask), "duplicate regionA_id");
+        uint64_t key;
+        if (symbol.contains("name")) {
+            const auto& name = symbol.at("name").get_ref<const std::string&>();
+            key = magic_blob::compute_symbol_key(name.data(), name.size(), salt);
+        } else key = parse_number(symbol.at("key").get<std::string>());
+        put(a + slot * 8, key, 8);
+        a[0xf00 + slot / 8] |= mask;
+        if (i < l.records) {
+            require(i < 0x10000, "Region A record number out of range");
+            a[0xf3c + slot / 8] |= mask;
+            records[id] = i;
         }
     }
-    return slots;
+    size_t t = 0;
+    for (size_t block = 0; block < l.a_blocks; ++block) {
+        auto* a = blob.data() + Header + block * Block;
+        put(a + 0xf78, t, 4);
+        for (size_t slot = 0; slot < 480; ++slot) {
+            size_t record = records[block * 480 + slot];
+            if (record == l.records) continue;
+            require(t / 34 < l.a_blocks, "Region A mapping table too small");
+            put(blob.data() + Header + (t / 34) * Block + 0xf7c + (t % 34) * 2, record, 2);
+            ++t;
+        }
+    }
 }
 
 using Names = std::unordered_map<uint64_t, std::string>;
@@ -91,33 +133,24 @@ static Names read_names(const std::vector<std::string>& paths, uint64_t salt) {
 }
 
 static Json export_blob(Bytes blob, const Bytes& text, const std::vector<std::string>& name_paths) {
-    const std::string original_hash = digest(blob.data(), blob.size());
     require(blob_decrypt(blob.data(), blob.size(), text.data(), text.size()), "blob authentication/decryption failed");
     auto* p = blob.data();
     Layout l(u32(p + 28), u32(p + 32), u32(p + 36));
+    require(blob.size() == full_file_size(l.a_count), "blob size differs from full-key layout capacity");
+    require(std::all_of(p + l.end, p + blob.size() - Mac, [](uint8_t byte) { return byte == 0; }),
+            "nonzero bytes in unused layout capacity");
     uint64_t tag = u64(p + 12), salt = u64(p + 20);
     Names names = read_names(name_paths, salt);
-    auto slots = record_slots(blob, l);
     Json doc;
     doc["encrypt_parms"] = {
         {"tag", number(tag)}, {"salt", number(salt)},
-        {"text_sha3", digest(text.data(), text.size())}, {"text_size", text.size()},
-        {"magic_version", hex(p, 12)}, {"file_size", blob.size()},
-        {"bitmap_a_n", l.a_count}, {"value_n", l.value_count}, {"record_n", l.records},
-        {"blob_sha3", original_hash}, {"container_mac", hex(p + blob.size() - Mac, Mac)}
+        {"text_sha3", digest(text.data(), text.size())}, {"magic_version", hex(p, 12)},
+        {"bitmap_a_n", l.a_count}, {"value_n", l.value_count}, {"record_n", l.records}
     };
     doc["symbols"] = Json::array();
     size_t named = 0;
     for (size_t i = 0; i < l.records; ++i) {
         Json symbol = Json::object();
-        if (!slots[i].empty()) {
-            uint64_t key = u64(p + slots[i][0]);
-            for (size_t offset : slots[i])
-                require(u64(p + offset) == key, "multiple distinct keys for one record are not supported");
-            auto it = names.find(key);
-            if (it == names.end()) symbol["key"] = number(key);
-            else { symbol["name"] = it->second; ++named; }
-        }
         const auto* r = p + l.record(i);
         uint64_t encoded = u64(r);
         symbol["type"] = std::to_string(r[8]);
@@ -125,6 +158,42 @@ static Json export_blob(Bytes blob, const Bytes& text, const std::vector<std::st
         symbol["record"] = number(encoded);
         doc["symbols"].push_back(std::move(symbol));
     }
+    // Keep B records first so their array indices remain their record numbers.
+    // Append occupied A slots without B records in global slot order.
+    auto& symbols = doc["symbols"];
+    for (size_t block = 0; block < l.a_blocks; ++block) {
+        const auto* a = p + Header + block * Block;
+        size_t t = u32(a + 0xf78);
+        for (size_t slot = 0; slot < 480; ++slot) {
+            bool used = (a[0xf00 + slot / 8] >> (slot % 8)) & 1;
+            bool mapped = (a[0xf3c + slot / 8] >> (slot % 8)) & 1;
+            require(used || !mapped, "unoccupied Region A slot has a record mapping");
+            if (!used) continue;
+            size_t index;
+            if (mapped) {
+                require(t < l.records && t / 34 < l.a_blocks, "invalid Region A record mapping");
+                index = u16(p + Header + (t / 34) * Block + 0xf7c + (t % 34) * 2);
+                ++t;
+                require(index < l.records, "Region A record number out of range");
+                require(!symbols[index].contains("regionA_id"), "multiple A slots for one B record");
+            } else {
+                index = symbols.size();
+                symbols.push_back(Json::object());
+            }
+            auto& symbol = symbols[index];
+            uint64_t key = u64(a + slot * 8);
+            auto it = names.find(key);
+            if (it == names.end()) symbol["key"] = number(key);
+            else { symbol["name"] = it->second; ++named; }
+            symbol["regionA_id"] = block * 480 + slot;
+        }
+    }
+    // Refuse an export that would silently discard noncanonical A bytes.
+    Bytes regenerated(l.b_start, 0);
+    write_region_a(regenerated, l, symbols, salt);
+    for (size_t i = 0; i < l.a_blocks; ++i)
+        require(std::memcmp(p + Header + i * Block, regenerated.data() + Header + i * Block, Payload) == 0,
+                "Region A contains data not representable by symbols/regionA_id");
     size_t c_entries = 0;
     for (size_t i = 0; i < l.c_blocks * 672; ++i) {
         const auto* entry = p + l.c_slot(i);
@@ -141,39 +210,25 @@ static Json export_blob(Bytes blob, const Bytes& text, const std::vector<std::st
         symbol["regionC_id"] = i;
         ++c_entries;
     }
-    // Preserve A's original placement, including occupied keys with no B record.
-    // Frame MACs are recomputed, not embedded as redundant state.
     auto& layout = doc["layout"];
-    layout["regionA"] = Json::array();
-    for (size_t i = 0; i < l.a_blocks; ++i)
-        layout["regionA"].push_back(hex(p + Header + i * Block, Payload));
     size_t tail_size = l.b_blocks * Payload - size_t(l.records) * 9;
     layout["regionB_tail"] = hex(p + l.record(l.records), tail_size);
-    // Zero padding is represented by file_size; retain only nonzero runs.
-    layout["padding"] = Json::array();
-    size_t cursor = l.end;
-    while (cursor < blob.size() - Mac) {
-        if (!p[cursor]) { ++cursor; continue; }
-        size_t start = cursor++;
-        while (cursor < blob.size() - Mac && p[cursor]) ++cursor;
-        layout["padding"].push_back({{"offset", start - l.end}, {"hex", hex(p + start, cursor - start)}});
-    }
-    std::cerr << "exported " << l.records << " records (" << named << " named), "
+    std::cerr << "exported " << doc.at("symbols").size() << " symbols (" << named << " named), "
+              << l.records << " B records, "
               << c_entries << " Region C slots\n";
     return doc;
 }
 
 static Bytes rebuild_blob(const Json& doc, const Bytes& text) {
     const auto& params = doc.at("encrypt_parms");
-    require(params.at("text_size").get<size_t>() == text.size() &&
-            params.at("text_sha3").get<std::string>() == digest(text.data(), text.size()),
+    require(params.at("text_sha3").get<std::string>() == digest(text.data(), text.size()),
             "game executable .text SHA3-256 mismatch");
     Layout l(params.at("bitmap_a_n").get<uint32_t>(), params.at("value_n").get<uint32_t>(),
              params.at("record_n").get<uint32_t>());
     const auto& symbols = doc.at("symbols");
-    require(symbols.is_array() && symbols.size() == l.records, "symbols count differs from record_n");
-    size_t file_size = params.at("file_size").get<size_t>();
-    require(file_size >= Mac && l.end <= file_size - Mac, "file_size too small for regions");
+    require(symbols.is_array() && symbols.size() >= l.records, "symbols count is less than record_n");
+    size_t file_size = full_file_size(l.a_count);
+    require(l.end <= file_size - Mac, "regions exceed full-key layout capacity");
     Bytes blob(file_size, 0);
     auto* p = blob.data();
     Bytes magic = unhex(params.at("magic_version").get<std::string>());
@@ -184,26 +239,10 @@ static Bytes rebuild_blob(const Json& doc, const Bytes& text) {
     put(p + 20, salt, 8);
     put(p + 28, l.a_count, 4); put(p + 32, l.value_count, 4); put(p + 36, l.records, 4);
     const auto& layout = doc.at("layout");
-    const auto& a = layout.at("regionA");
-    require(a.is_array() && a.size() == l.a_blocks, "Region A block count mismatch");
-    for (size_t i = 0; i < l.a_blocks; ++i) {
-        auto payload = unhex(a[i].get<std::string>());
-        require(payload.size() == Payload, "Region A payload size mismatch");
-        std::copy(payload.begin(), payload.end(), p + Header + i * Block);
-    }
-    auto slots = record_slots(blob, l);
+    write_region_a(blob, l, symbols, salt);
     for (size_t i = 0; i < l.c_blocks * 672; ++i) put(p + l.c_slot(i) + 4, 0xffff, 2);
     for (size_t i = 0; i < l.records; ++i) {
         const auto& symbol = symbols[i];
-        if (!slots[i].empty()) {
-            require(symbol.contains("name") != symbol.contains("key"), "symbol needs exactly one of name/key");
-            uint64_t key;
-            if (symbol.contains("name")) {
-                auto name = symbol.at("name").get<std::string>();
-                key = magic_blob::compute_symbol_key(name.data(), name.size(), salt);
-            } else key = parse_number(symbol.at("key").get<std::string>());
-            for (size_t slot : slots[i]) require(u64(p + slot) == key, "name/key differs from Region A");
-        }
         uint64_t record = parse_number(symbol.at("record").get<std::string>());
         uint64_t rva = parse_number(symbol.at("rva").get<std::string>());
         uint64_t type = parse_number(symbol.at("type").get<std::string>());
@@ -221,21 +260,7 @@ static Bytes rebuild_blob(const Json& doc, const Bytes& text) {
     auto tail = unhex(layout.at("regionB_tail").get<std::string>());
     require(tail.size() == l.b_blocks * Payload - size_t(l.records) * 9, "Region B tail size mismatch");
     std::copy(tail.begin(), tail.end(), p + l.record(l.records));
-    size_t previous_end = 0;
-    size_t padding_size = blob.size() - Mac - l.end;
-    for (const auto& run : layout.at("padding")) {
-        size_t offset = run.at("offset").get<size_t>();
-        auto bytes = unhex(run.at("hex").get<std::string>());
-        require(offset >= previous_end && offset <= padding_size && bytes.size() <= padding_size - offset,
-                "padding run out of range or overlapping");
-        std::copy(bytes.begin(), bytes.end(), p + l.end + offset);
-        previous_end = offset + bytes.size();
-    }
     require(blob_encrypt(p, blob.size(), text.data(), text.size()), "original-format encryption failed");
-    require(hex(p + blob.size() - Mac, Mac) == params.at("container_mac").get<std::string>(),
-            "rebuilt container MAC differs from original");
-    require(digest(p, blob.size()) == params.at("blob_sha3").get<std::string>(),
-            "rebuilt blob differs from original SHA3-256");
     return blob;
 }
 
@@ -260,7 +285,7 @@ int main(int argc, char** argv) {
         } else {
             auto blob = rebuild_blob(read_json(argv[3]), text);
             write_file(argv[4], blob.data(), blob.size());
-            std::cerr << "rebuilt " << blob.size() << " bytes; original SHA3-256 verified\n";
+            std::cerr << "rebuilt " << blob.size() << " bytes\n";
         }
     } catch (const std::exception& e) {
         std::cerr << "magicblob: " << e.what() << '\n';

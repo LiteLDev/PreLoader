@@ -29,14 +29,10 @@ is introduced. Both commands validate their inputs before opening the output.
         "tag": "0x...",
         "salt": "0x...",
         "text_sha3": "...",
-        "text_size": 123,
         "magic_version": "0b0e0b6f6642445302000000",
-        "file_size": 123,
         "bitmap_a_n": 123,
         "value_n": 123,
-        "record_n": 123,
-        "blob_sha3": "...",
-        "container_mac": "..."
+        "record_n": 123
     },
     "symbols": [
         {
@@ -44,19 +40,27 @@ is introduced. Both commands validate their inputs before opening the output.
             "type": "9",
             "rva": "0x008dd0c0",
             "record": "0x0123456789abcdef",
+            "regionA_id": 1234,
             "regionC_id": 42
         },
         {
             "key": "0xc0abaa21f49d9c9d",
             "type": "11",
             "rva": "0x04840080",
-            "record": "0x0123456789abcdef"
+            "record": "0x0123456789abcdef",
+            "regionA_id": 5678
+        },
+        {
+            "key": "0x2f006d6299fed654",
+            "regionA_id": 1
+        },
+        {
+            "name": "?anotherExample@@...",
+            "regionA_id": 2
         }
     ],
     "layout": {
-        "regionA": ["..."],
-        "regionB_tail": "...",
-        "padding": []
+        "regionB_tail": "..."
     }
 }
 ```
@@ -66,37 +70,77 @@ Values above illustrate the schema, not a valid reconstruction fixture.
 - `encrypt_parms` keeps the requested spelling. `text_sha3` is
   SHA3-256 of the PE `.text` section's `VirtualSize` bytes, zero-filled past
   raw data as the PE loader does. It is not the prefixed host-binding hash.
-- `symbols[i]` is **B record i**. There is no extra record-number field.
-  All records are included, even if they have no C mapping.
+  The section length comes from the executable, so `text_size` is omitted.
+- The first `record_n` entries retain **B record i at symbols[i]**. There is
+  no extra record-number field. All B records are included, even without C
+  mappings. Remaining entries describe occupied A slots without B records,
+  appended in global A-slot order; they contain only `name` or `key` plus
+  `regionA_id`, with no `type`, `rva`, `record` or `regionC_id`.
 - `record` is the original 64-bit encoded value **after block decryption,
   before RVA fixup**. It is required for known and unknown names alike;
-  the 32-bit RVA does not uniquely recover it.
+  the 32-bit RVA does not uniquely recover it. A-only entries have no `record`.
 - Exactly one of `name` and `key` identifies an indexed record. The tool
   recalculates keys from supplied names using this blob's salt. A record
   without any A mapping retains its place and record data but has neither
-  field; neither of the tested client/server files has such records.
+  identity field nor `regionA_id`; neither tested client/server file has such
+  records. Name lists also resolve A-only entries.
+- `regionA_id` is a **zero-based global A slot**: `block * 480 + slot_in_block`.
+  It preserves the original collision placement. Rebuild generates the keys,
+  occupied/mapped bitmaps, prefix counts and B-record mapping table from the
+  symbols, their A slots and the first `record_n` array indices.
 - `regionC_id` is a **zero-based global C slot**, not a block number or byte
   offset: `block * 672 + slot_in_block`. It is omitted when absent, including
   for earlier records sharing an RVA with the C-indexed record.
   Rebuild places `{rva, i}` at that slot. Empty slots become `{0, 65535}`.
-- `layout.regionA` preserves each A block's 4032-byte payload as hex, in block
-  order. This retains original collision placement, bitmaps, mapping tables,
-  and the many occupied keys without a B record. Such keys cannot be inferred
-  from the symbol record list. Names/keys are checked against those mappings.
-- `regionB_tail` retains unused bytes of the final B payload.
-  `padding` stores only nonzero runs as `{"offset": 0, "hex": "..."}`,
-  relative to the end of the C region. Other padding bytes are zero;
-  `file_size` preserves the total length. All region offsets are derived from
-  the counts using the existing format.
+- `layout` contains no A-region payload. Unused A bytes are regenerated as zero.
+  Export checks that the generated A payloads exactly match the originals;
+  unrepresentable contents or multiple A slots for one B record are rejected
+  before writing JSON. JSON from the older `layout.regionA` format must be
+  re-exported to use this schema.
+- `regionB_tail` retains unused bytes of the final B payload. File length and
+  trailing zeros are generated from the full-key capacity rule below, so
+  neither `file_size` nor `layout.padding` is stored.
 - Frame and container HMACs are recomputed with the original algorithms.
-  Rebuild checks the retained container MAC and whole-file SHA3-256 before
-  writing the destination. Unmodified exports reproduce the original bytes.
+  Neither the original container MAC nor a whole-file hash is stored or
+  compared with the output. Unmodified exports reproduce the original bytes.
 
-This is a lossless export/reconstruction tool, not an editor that reorders
-records or changes RVAs. Altered names, records, C slots or layout that would
-change the original file are rejected. A wrong executable fails the `.text`
-hash check. No original executable code or encryption key material is embedded
-in the JSON.
+Rebuild validates the executable's `.text` hash and input structure, including
+record/RVA consistency and duplicate slots. Structurally valid changes produce
+a new blob with freshly computed MACs. No original executable code or
+encryption key material is embedded in the JSON.
+
+## File capacity and trailing zeros
+
+The two tested files retain the capacity calculated for the **complete key
+set**, even though the actual B/C regions contain fewer records. This is not
+4 KiB or 64 KiB page alignment. The rule uses the original layout routine
+(PreLoader 1.16.8 RVA `0x447d00`) with all three input counts set to
+`n = bitmap_a_n`:
+
+```text
+w = smallest byte width holding n (1..4)
+A = ceil(n / 360)
+inline_values = min(n, A * floor(68 / w))
+overflow = ceil((n - inline_values) / floor(4032 / w))
+B = ceil(n / 448)
+C = ceil(ceil(4*n / 3) / floor(4032 / (4 + w)))
+file_bytes = 40 + 4064 * (A + overflow + B + C) + 32
+```
+
+These capacity counts do not change the actual A/B/C offsets, which still use
+the metadata's distinct counts. Bytes between the actual C end and the final
+32-byte container MAC are zero before outer encryption.
+
+| Fixture | n | w | A | Overflow | B | C | File bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Server | 1,112,662 | 3 | 3,091 | 778 | 2,484 | 2,576 | 36,287,528 |
+| Client | 1,506,673 | 3 | 4,186 | 1,053 | 3,364 | 3,488 | 49,137,896 |
+
+Both original sizes match this rule exactly. Export validates the input file's
+length and unused zero capacity; other allocation layouts are not silently
+treated as this format. The original producer's allocation sequence has not
+been traced, so the retained-capacity explanation is an inference from the
+layout routine and these samples.
 
 ## Optional name lists
 
@@ -120,5 +164,7 @@ python3 tests/magicblob_roundtrip.py --tool build/inspection/magicblob \
 ```
 
 The test verifies exact binary reconstruction with and without a names list,
-the JSON record count, field conventions, independent PE `.text` hashing,
-and rejection of mismatched executable hashes, records and C slot duplicates.
+the JSON record count, A-only keys and names, field conventions, independent PE
+`.text` hashing, and rejection of mismatched executable hashes, records,
+duplicate A/C slots. It also verifies that a valid type edit produces a new
+blob whose MACs pass input authentication on export.
